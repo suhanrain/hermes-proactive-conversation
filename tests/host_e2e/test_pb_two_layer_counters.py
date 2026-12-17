@@ -88,6 +88,8 @@ def test_window_budget_stops_releases_until_a_user_message():
     # A real user message reopens the window.
     state = policy.on_user_message(state, cfg, DUE + 10, _rng())
     assert state.attempt_since_user == 0 and state.visible_since_user == 0
+    # The window is armed again only once the bot answers, so answer before making it due.
+    state = policy.on_reply(state, cfg, DUE + 20, _rng())
     state.deadline = T0
     state, action, reason = policy.evaluate_release(state, cfg, DUE + 70, _rng())
     assert (action, reason) == ("allow", C.REASON_WINDOW_DUE)

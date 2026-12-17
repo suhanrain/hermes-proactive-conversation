@@ -607,8 +607,9 @@ def test_a_declaration_mirror_marks_the_authorisation_it_owns(declared, plugin_s
     assert declared.user_message("在吗") == [], "user traffic must never be blocked"
     assert declared.blob["origin"] == ORIGIN, "the user-message write dropped the origin marker"
 
-    # a policy skip (a wake inside the window rewrites the state)
-    assert declared.wake(advance=1) == [{"action": "skip", "reason": C.REASON_WINDOW_OPEN}]
+    # a policy skip (a wake inside the window rewrites the state). After a user message the
+    # session owes a reply, so the skip reason is the owed-reply one until the bot answers.
+    assert declared.wake(advance=1) == [{"action": "skip", "reason": C.REASON_AWAITING_REPLY}]
     assert declared.blob["origin"] == ORIGIN, "the skip write dropped the origin marker"
 
     # pause / resume (the session-control writers)

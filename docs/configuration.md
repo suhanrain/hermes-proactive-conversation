@@ -55,7 +55,7 @@
 | `enabled` | `false` = 显式关闭该会话。 |
 | `timezone` | IANA 时区名（如 `Asia/Shanghai`），用于免打扰与自然日边界。 |
 | `dnd_start` / `dnd_end` | 免打扰起止（`HH:MM`）。 |
-| `min_idle_seconds` / `max_idle_seconds` | 静默窗口上下界（秒）。 |
+| `min_idle_seconds` / `max_idle_seconds` | 静默窗口上下界（秒）。窗口从**机器人把上一轮话说完**的那一刻起算，不是从你发消息起算——机器人还在跑工具、写长回复时不会被插话。一轮跑完没有产出回复时，插件宁可一直静默，也不会事后补发。 |
 
 ### 计数器键（`window_max_attempts` / `window_min_visible` / `day_max_silent` 必需，`day_max_attempts` 可选）
 

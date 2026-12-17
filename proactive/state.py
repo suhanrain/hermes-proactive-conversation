@@ -45,6 +45,7 @@ STATE_KEYS = (
     "silent_count",
     "visible_since_user",
     "attempt_since_user",
+    "awaiting_reply",
 )
 
 _STR_FIELDS = ("day", "status")
@@ -58,6 +59,11 @@ _INT_FIELDS = ("attempt_count", "visible_count", "silent_count",
 #: those are always written, so tolerating a missing one here can never change a count.
 _TOLERATED_ABSENT_INT_FIELDS = ("attempt_count", "visible_count",
                                 "silent_count", "visible_since_user", "attempt_since_user")
+
+#: Boolean state keys an older blob may not carry. Same reasoning as above: ``awaiting_reply``
+#: appeared with the reply-anchored window, and reading a pre-existing blob as "no reply owed" is
+#: the safe default — dropping the whole session because one flag is missing is not.
+_TOLERATED_ABSENT_BOOL_FIELDS = ("awaiting_reply",)
 
 # ── the durable ``pending`` pin ───────────────────────────────────────────────────────────────
 # ``pending`` is the release pin (``{"released_at", "session_id"}``). A plugin-controlled
@@ -120,6 +126,11 @@ class SessionState:
     #: reopens the window (clears it). The window's silent total is ``attempt_since_user −
     #: visible_since_user`` — derived, never stored. Cleared by ``on_user_message`` and rollover.
     attempt_since_user: int = 0
+    #: ``True`` while the user has spoken and this bot has **not finished answering** them. The
+    #: idle window is measured from the bot's own reply, so while this flag is up no deadline has
+    #: been sampled and no round may be released. It is cleared by :func:`policy.on_reply`, by a
+    #: committed proactive round, and by a restart — never by a timer.
+    awaiting_reply: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {key: getattr(self, key) for key in STATE_KEYS}
@@ -136,7 +147,9 @@ class SessionState:
         """
         if not isinstance(data, dict):
             return None
-        required_keys = tuple(key for key in STATE_KEYS if key not in _TOLERATED_ABSENT_INT_FIELDS)
+        required_keys = tuple(key for key in STATE_KEYS
+                              if key not in _TOLERATED_ABSENT_INT_FIELDS
+                              and key not in _TOLERATED_ABSENT_BOOL_FIELDS)
         if any(key not in data for key in required_keys):
             return None
         for key in _NUM_FIELDS:
@@ -172,6 +185,10 @@ class SessionState:
             silent_count=int(data.get("silent_count", 0)),
             visible_since_user=int(data.get("visible_since_user", 0)),
             attempt_since_user=int(data.get("attempt_since_user", 0)),
+            # Absent on every blob written before the reply-anchored window: "no reply owed" is
+            # the safe reading, and tolerating it keeps an old session usable instead of silently
+            # turning it OFF.
+            awaiting_reply=bool(data.get("awaiting_reply", False)),
         )
         if state.status not in (C.STATUS_ACTIVE, C.STATUS_PAUSED):
             return None

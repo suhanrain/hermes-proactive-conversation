@@ -2,6 +2,41 @@
 
 All notable changes to `proactive-conversation` are documented here. **v1.0.0 is the first public release.**
 
+## v1.0.2 — 2026-12-17
+
+### Fixed
+
+- **The idle window is now anchored on the bot's reply, not on the user's message.** A turn can
+  spend twenty minutes in tool calls; sampling the window at the user's timestamp let it come due
+  while the agent was still working, so proactive rounds were released into the queue mid-turn,
+  interrupted by the next turn, and never committed — which in turn froze `attempt_count` /
+  `last_release_at` and made `window_max_attempts` / `day_max_attempts` inert (85 releases, 15
+  committed, in one observed day). `policy.on_user_message` no longer samples a deadline: it raises
+  `state.awaiting_reply`. The window is sampled by the new `policy.on_reply`, called from
+  `transform_llm_output` when an ordinary turn's final text lands, and by `commit_release` for the
+  plugin's own rounds.
+- **Nothing is released while a reply is owed.** `policy._evaluate_two_layer` now short-circuits on
+  `state.awaiting_reply` with the new reason code `reply:awaiting`, ahead of the window/day/silent
+  caps, and queues no release ticket. A turn that dies without ever producing a reply leaves the
+  session silent until the user speaks again — deliberately fail-silent, with no
+  transcript-time fallback that would reintroduce a catch-up send.
+- **A restart voids the round it killed and moves no counter.** The host exposes no startup hook and
+  a plugin may not add one, so the first `pre_gateway_dispatch` of a process is treated as the
+  restart: a session still carrying a `pending` pin has that ticket dropped and its window
+  re-sampled from *now* (`policy.on_startup`), so a deadline that expired while the gateway was down
+  cannot fire the moment it comes back. `attempt_count` / `visible_count` / `silent_count` /
+  `attempt_since_user` / `visible_since_user` / `day` are left untouched.
+
+### Added
+
+- `SessionState.awaiting_reply` (persisted; absent on older blobs and read as `false`, so existing
+  sessions keep working instead of being treated as unconfigured).
+- `contract.REASON_AWAITING_REPLY` (`reply:awaiting`).
+
+### Verification
+
+- `pytest -q --ignore=tests/host_e2e`: **658 passed, 9 skipped**.
+
 ## v1.0.1 — 2026-11-23
 
 ### Fixed

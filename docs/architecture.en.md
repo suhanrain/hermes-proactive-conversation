@@ -22,6 +22,11 @@ flowchart TD
 
 > **Decide first, generate later.** The plugin first decides whether the round is worth speaking (`B`); only if it is allowed does it assemble and filter material (`C`/`D`). If nothing qualifies, nothing is sent and no tokens are burned.
 
+"On time" means the gap after the bot finished its previous reply, somewhere between
+`min_idle_seconds` and `max_idle_seconds`. Your message does not start that clock, so a turn that
+is still running tools or writing a long answer never gets interrupted by the plugin. If a turn
+ends without producing a reply, the plugin stays quiet instead of sending one later.
+
 ## Where content filtering sits, and why it exists
 
 **Position**: it is the gate between `C` (assemble material) and `E` (hand to the model) — it reviews the assembled chat records / memories, drops the useless or out-of-bounds ones, and hands the rest to the model.

@@ -231,7 +231,7 @@ def test_enable_refuses_an_incomplete_config_without_writing(store):
     assert _blob(store, entry.session_key) == "MISSING", "a refused enable must write nothing"
 
 
-def test_a_user_message_re_anchors_the_stored_window(store):
+def test_a_user_message_owes_a_reply_and_the_answer_anchors_the_window(store):
     source = support.dm_source()
     runtime.set_clock(lambda: T0)
     runtime.set_rng(support.FixedRng(0.5))
@@ -245,13 +245,20 @@ def test_a_user_message_re_anchors_the_stored_window(store):
             event=support.make_event(session_key=entry.session_key, source=source,
                                      timestamp=support.at_clock(T0)),
             gateway=None, session_store=store)
+
+        pending = _blob(store, entry.session_key)["state"]
+        assert pending["last_user_at"] == T0
+        assert pending["anchor_at"] == T0
+        assert pending["awaiting_reply"] is True, "the session owes an answer"
+        assert pending["deadline"] == before["deadline"], "a user message must not arm the window"
+
+        # The bot answers. That is the instant the idle window is sampled from.
+        runtime.transform_llm_output(response_text="在的", session_id=entry.session_id)
     finally:
         runtime.reset_seams()
     after = _blob(store, entry.session_key)["state"]
-    assert after["last_user_at"] == T0
-    assert after["anchor_at"] == T0
-    assert after["deadline"] == T0 + 6 * 3600, "the window was re-sampled by the user message"
-    assert after["deadline"] != before["deadline"]
+    assert after["awaiting_reply"] is False
+    assert after["deadline"] == T0 + 6 * 3600, "the window is sampled from the answer"
 
 
 def test_state_round_trip_is_lossless(store):
@@ -307,3 +314,46 @@ def test_a_declaration_stamped_blob_is_authorised(store):
     })
     read = store_mod.read(store, entry.session_key, dims)
     assert read.usable is True and read.origin == C.ORIGIN_DECLARATION
+
+
+def test_a_restart_voids_the_in_flight_pin_and_keeps_every_counter(store):
+    """The first hook of a process is the restart: a dead round is dropped, the books are kept.
+
+    Without this, a pin left by the previous process survives and the window keeps the deadline
+    that expired while the gateway was down — the first wake would fire immediately (the
+    catch-up send the restart must never produce).
+    """
+    source = support.dm_source()
+    runtime.set_clock(lambda: T0)
+    runtime.set_rng(support.FixedRng(0.5))
+    try:
+        entry, dims, _ = _enable(store, source)  # deadline = T0 + 15h
+        read = store_mod.read(store, entry.session_key, dims)
+        state = read.state
+        state.pending = {"released_at": T0 - 3600, "session_id": entry.session_id}
+        state.attempt_count = 5
+        state.visible_count = 4
+        state.silent_count = 1
+        state.attempt_since_user = 2
+        state.visible_since_user = 1
+        store_mod.write(store, entry.session_key, config_raw=read.config_raw, state=state,
+                        dims=dims, origin=read.origin)
+
+        runtime.set_rng(support.FixedRng(0.0))  # the re-sample lands on the floor: T0 + 6h
+        verdict = runtime.pre_gateway_dispatch(
+            event=support.make_wake(entry.session_key, entry.session_id),
+            gateway=None, session_store=store)
+    finally:
+        runtime.reset_seams()
+
+    after = _blob(store, entry.session_key)["state"]
+    assert after["pending"] is None, "the restart must void the in-flight ticket"
+    assert after["deadline"] == T0 + 6 * 3600, (
+        "the window is re-sampled from the restart, not from the deadline that died with the process")
+    assert verdict["action"] == "skip", f"a restart must not fire a round: {verdict!r}"
+
+    assert after["attempt_count"] == 5, "a restart must not refresh the day's budget"
+    assert after["visible_count"] == 4
+    assert after["silent_count"] == 1
+    assert after["attempt_since_user"] == 2
+    assert after["visible_since_user"] == 1

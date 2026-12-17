@@ -264,8 +264,9 @@ def test_clock_enumerates_a_mirrored_channel_level_session_and_releases(
     assert isinstance(blob, dict), f"the channel declaration did not mirror: {blob!r}"
     assert blob["dims"]["session_id"] == s.sid, blob["dims"]
 
-    # The message opened a window of U[600, 1800]s (FixedRng(0.0) ⇒ 600s). Advance past the minimum,
-    # well inside the maximum: the round is now due.
+    # The bot answers the user: the reply is what opens the window of U[600, 1800]s
+    # (FixedRng(0.0) ⇒ 600s). Advance past the minimum, well inside the maximum: the round is due.
+    rt.transform_llm_output(response_text="在的", session_id=s.sid)
     s.clock["now"] += 700.0
 
     sessions = rt._clock_sessions(s.store)

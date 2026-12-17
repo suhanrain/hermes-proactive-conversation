@@ -128,6 +128,16 @@ _boundary: Optional[_permissions.Boundary] = None
 #: the tool gate and delivery seam still consult the map, and tests inject synthetic tickets.
 _tickets: Dict[str, Dict[str, Any]] = {}
 
+#: ``host session id -> session key`` for every turn the user opened, so that the seam that runs
+#: when the **bot** finishes answering (``transform_llm_output``) can find the session's blob: that
+#: hook is told the host session id and nothing else. Process-local on purpose — a reply can only
+#: follow a user message the same process saw.
+_reply_routes: Dict[str, str] = {}
+
+#: Whether this process has already handled its first hook — the closest thing to a "startup"
+#: signal this plugin has (the host offers no startup seam, and a plugin may not add one).
+_startup_applied: bool = False
+
 #: The host session-store handle captured from the first inbound hook, for the trigger clock
 #: (:func:`arm_trigger_clock`). ``None`` until the first inbound hook has run.
 _arm_store_handle: Any = None
@@ -265,6 +275,9 @@ def reset_seams() -> None:
     _clock = time.time
     _rng = random.Random()
     _tickets.clear()
+    _reply_routes.clear()
+    global _startup_applied
+    _startup_applied = False
     _arm_store_handle = None
     _trigger.reset()
     # A reset is a fresh process for the operator-visible declaration summary too.
@@ -1192,6 +1205,34 @@ def arm_trigger_clock(store_handle: Any = None) -> bool:
         return False
 
 
+def _reset_pin_after_restart(read: Any, store_handle: Any, session_key: str,
+                             dims: Dict[str, Any], now: float) -> Any:
+    """On the first hook of a process: void a round the restart killed, keep every counter.
+
+    The host exposes no startup hook and this plugin may not add one, so the first dispatch of a
+    process is treated as the restart. Only a session that still carries a ``pending`` pin is
+    touched: that pin belongs to a turn the previous process died inside. Its window is re-sampled
+    from *now*, so a restart can never fire immediately on a deadline that expired while the
+    process was down. ``attempt_count`` / ``visible_count`` / ``silent_count`` /
+    ``attempt_since_user`` / ``visible_since_user`` are left exactly as the previous run wrote
+    them — a restart must not refresh a day's budget.
+    """
+    global _startup_applied
+    if _startup_applied:
+        return read
+    _startup_applied = True
+    if not read.usable or read.state is None or read.state.pending is None:
+        return read
+    state = policy.on_startup(read.state, read.config, now, _rng)
+    store.write(store_handle, session_key, config_raw=read.config_raw, state=state, dims=dims,
+                origin=read.origin)
+    logger.info("proactive-conversation: the restart voided the in-flight round of %s "
+                "(ticket dropped, window re-sampled, counters kept)",
+                _content.short_digest(session_key))
+    return store.SessionRead(config=read.config, state=state, config_raw=read.config_raw,
+                             dims=read.dims, origin=read.origin)
+
+
 def pre_gateway_dispatch(event: Any = None, gateway: Any = None, session_store: Any = None,
                          **kwargs: Any) -> Optional[Dict[str, Any]]:
     """Eligibility gate: ``{"action": "skip"}`` for a refused wake, ``None`` (pass) otherwise."""
@@ -1222,6 +1263,11 @@ def _dispatch(event: Any, gateway: Any, session_store: Any) -> Optional[Dict[str
     store_handle = _store_handle(session_store, gateway)
     if event is None or store_handle is None:
         return None
+    # Capture the handle even when the trigger clock is not armed: the reply seam
+    # (``transform_llm_output``) needs it to re-anchor the window on an ordinary turn, and an
+    # ordinary turn is exactly what an unarmed clock still has to serve.
+    global _arm_store_handle
+    _arm_store_handle = store_handle
     arm_trigger_clock(store_handle)
     session_key = session_key_for(event, gateway)
     if not session_key:
@@ -1254,6 +1300,8 @@ def _dispatch(event: Any, gateway: Any, session_store: Any) -> Optional[Dict[str
         # written for it. A user message still passes through.
         return {"action": "skip", "reason": declared_refusal} if wake else None
 
+    read = _reset_pin_after_restart(read, store_handle, session_key, dims, now)
+
     if not wake:
         # A real user message: never blocked, never silently dropped. It re-anchors the silence
         # window and clears the since-user counters — for a configured session only; an OFF
@@ -1266,6 +1314,14 @@ def _dispatch(event: Any, gateway: Any, session_store: Any) -> Optional[Dict[str
             store.write(store_handle, session_key,
                         config_raw=read.config_raw, state=state, dims=dims,
                         origin=read.origin)
+            # Bind this host session id to its session key: when the answer lands,
+            # ``transform_llm_output`` is told the id only, and that is the moment the window
+            # starts from. The hook may not have been given an id, so fall back to the one the
+            # blob was stored with.
+            route_id = (session_id or (read.dims or {}).get("session_id")
+                        or (dims or {}).get("session_id"))
+            if route_id:
+                _reply_routes[str(route_id)] = str(session_key)
         return None
 
     # A heartbeat wake: this is the round the plugin exists to decide.
@@ -1391,6 +1447,46 @@ def pre_llm_call(user_message: Any = None, turn_id: Any = None, session_id: Any 
 # ── hook: transform_llm_output ──────────────────────────────────────────────────────────────
 
 
+def _reanchor_on_reply(session_id: str) -> None:
+    """The bot finished answering: start this session's idle window **now**.
+
+    The reply-anchored window. ``policy.on_user_message`` only records that a reply is owed; the
+    deadline is sampled here, at the one seam that runs once per turn with the final text in hand.
+    A turn this plugin released itself never reaches this path — it settles through
+    ``policy.commit_release`` instead.
+
+    Fail soft: a session that cannot be read or written simply keeps its current anchor. This hook
+    must never break an ordinary conversation.
+    """
+    handle = _arm_store_handle
+    if handle is None:
+        return
+    try:
+        session_key = _reply_routes.get(str(session_id), "")
+        if not session_key:
+            # Fall back to the declared sessions: a restart dropped the route map, but the blob is
+            # still there and an answer is still owed to it.
+            for entry in _clock_sessions(handle):
+                if str(entry.get("session_id") or "") == str(session_id):
+                    session_key = str(entry.get("session_key") or "")
+                    break
+        if not session_key:
+            return
+        dims = store.stored_dims(handle, session_key)
+        if not dims:
+            return
+        read = store.read(handle, session_key, dims)
+        if not read.usable:
+            return
+        state = policy.on_reply(read.state, read.config, _clock(), _rng)
+        store.write_ordered(handle, session_key, config_raw=read.config_raw, state=state,
+                            dims=dims, origin=read.origin)
+    except Exception as exc:  # never silence or fail an ordinary turn because of this
+        logger.warning("proactive-conversation: could not re-anchor the window on the reply: %s",
+                       type(exc).__name__)
+
+
+
 def transform_llm_output(response_text: Any = None, session_id: Any = None, platform: Any = None,
                          turn_id: Any = None, **kwargs: Any) -> Optional[str]:
     """Delivery-gate re-check: ``[SILENT]`` when the session moved under a released turn.
@@ -1417,6 +1513,9 @@ def transform_llm_output(response_text: Any = None, session_id: Any = None, plat
         return None
     ticket = _tickets.pop(ticket_key, None)  # pop: at most one re-check per released round
     if ticket is None:
+        # No released round for this session: this is an ordinary turn ending, i.e. the bot just
+        # finished speaking to the user. That is the instant the idle window starts from.
+        _reanchor_on_reply(ticket_key)
         return None
     try:
         return _recheck(ticket, response_text)

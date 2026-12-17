@@ -238,6 +238,9 @@ REASON_SILENT_CAP = "cap:silent"
 #: this user-message window; the next real user message reopens it.
 REASON_CAP_WINDOW = "cap:window"
 REASON_WINDOW_OPEN = "window:open"
+#: The session owes a reply: the user has spoken and this bot has not finished answering yet.
+#: The idle window has not been sampled, so no release may be queued (see ``policy.on_user_message``).
+REASON_AWAITING_REPLY = "reply:awaiting"
 REASON_WINDOW_DUE = "window:due"
 REASON_USER_MESSAGE = "user-message"
 #: The wake's session id could not be resolved, so a release could never be counted/re-checked.

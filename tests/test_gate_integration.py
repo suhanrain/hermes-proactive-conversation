@@ -174,18 +174,26 @@ def test_a_wake_for_an_unconfigured_session_is_refused(plugin, store, rt):
 
 
 
-def test_a_real_user_message_is_never_blocked_and_re_anchors_the_window(harness):
+def test_a_real_user_message_is_never_blocked_and_owes_a_reply(harness):
+    """User traffic always gets through; the window itself waits for the bot's answer."""
     harness.clock["now"] = T0 + 30 * HOUR  # past the sampled window, but no wake is run
-    assert harness.user_message(advance=0) == []
+    before = harness.state["deadline"]
+    assert harness.user_message(advance=0) == [], "user traffic must never be blocked"
     assert harness.state["last_user_at"] == T0 + 30 * HOUR
-    assert harness.state["deadline"] == T0 + 30 * HOUR + 6 * HOUR
+    assert harness.state["awaiting_reply"] is True, "the window waits for the bot's reply"
+    assert harness.state["deadline"] == before, "a user message must not arm the window"
     assert harness.state["visible_since_user"] == 0
 
 
-def test_the_window_is_anchored_on_the_messages_own_timestamp(harness):
-    """The user's message time is the anchor, not the moment the hook happened to run."""
+def test_the_message_own_timestamp_is_recorded_but_does_not_arm_the_window(harness):
+    """The user's message time is what the state records, not the moment the hook happened to run.
+
+    It is recorded on ``last_user_at``/``anchor_at``; the *window* is sampled later, when the bot
+    finishes answering (see ``test_reply_anchored_window.py``).
+    """
     from datetime import datetime
 
+    before = harness.state["deadline"]
     harness.clock["now"] = T0 + 2 * HOUR + 90
     naive = datetime.fromtimestamp(T0 + 2 * HOUR)  # how MessageEvent builds it: datetime.now()
     event = support.make_event(text="刚开完会", session_key=harness.entry.session_key,
@@ -193,7 +201,8 @@ def test_the_window_is_anchored_on_the_messages_own_timestamp(harness):
     assert support.invoke_hook("pre_gateway_dispatch", event=event, gateway=None,
                                session_store=harness.store) == []
     assert harness.state["last_user_at"] == pytest.approx(T0 + 2 * HOUR, abs=1)
-    assert harness.state["deadline"] == pytest.approx(T0 + 2 * HOUR + 6 * HOUR, abs=1)
+    assert harness.state["awaiting_reply"] is True
+    assert harness.state["deadline"] == before, "the message time must not sample the window"
 
 
 def test_the_window_is_anchored_on_an_aware_timestamp_too(harness):
@@ -392,5 +401,5 @@ def test_an_unusable_sanity_setting_cannot_turn_a_stale_timestamp_into_an_early_
                                  source=harness.source, timestamp=month_old),
         gateway=None, session_store=store) == []
     assert harness.state["anchor_at"] == harness.clock["now"], "the month-old stamp is ignored"
-    assert harness.wake() == [{"action": "skip", "reason": C.REASON_WINDOW_OPEN}], (
+    assert harness.wake() == [{"action": "skip", "reason": C.REASON_AWAITING_REPLY}], (
         "no release can be manufactured out of a refused setting")

@@ -45,16 +45,23 @@ def test_window_sample_stays_inside_the_configured_bounds():
     assert policy.sample_deadline(T0, cfg, support.FixedRng(0.5)) == T0 + 15 * HOUR
 
 
-def test_new_user_message_resamples_the_window_and_resets_the_unanswered_counter():
+def test_new_user_message_reopens_the_window_and_owes_a_reply():
+    """A user message reopens the window, but arms nothing until the bot has answered it."""
     cfg = support.config(support.CONFIG_A)
     state = _due_state(cfg, visible_since_user=2, visible_count=1, dnd_hold=True, dnd_blocked_at=T0 - HOUR)
     now = T0 + 2 * HOUR
     after = policy.on_user_message(state, cfg, now, support.FixedRng(0.0), anchor_at=T0 + HOUR)
     assert after.anchor_at == T0 + HOUR
-    assert after.deadline == T0 + HOUR + 6 * HOUR
+    assert after.awaiting_reply is True, "the window waits for the reply, not for the user"
     assert after.visible_since_user == 0
     assert after.dnd_hold is False
     assert after.visible_count == 1, "a user message must not move the daily counter"
+
+    # The reply is what samples the window — from the moment the bot actually spoke.
+    spoken = policy.on_reply(after, cfg, now, support.FixedRng(0.0))
+    assert spoken.awaiting_reply is False
+    assert spoken.anchor_at == now
+    assert spoken.deadline == now + 6 * HOUR
 
 
 def test_evaluation_never_moves_the_anchor_while_the_window_is_open():
@@ -106,7 +113,9 @@ def test_window_cap_reopens_on_a_user_message():
 
     state = policy.on_user_message(state, cfg, T0, support.FixedRng(0.0))
     assert state.attempt_since_user == 0, "a user message reopens the window"
-    state.deadline = T0  # the user message re-sampled it; make it due again
+    # The window is arms only when the answer lands, so answer first, then make it due.
+    state = policy.on_reply(state, cfg, T0, support.FixedRng(0.0))
+    state.deadline = T0
     _, action, reason = policy.evaluate_release(state, cfg, T0, support.FixedRng(0.0))
     assert (action, reason) == ("allow", C.REASON_WINDOW_DUE)
 

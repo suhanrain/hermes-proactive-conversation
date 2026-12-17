@@ -55,7 +55,7 @@ Per-session keys:
 | `enabled` | `false` = explicitly disable this session. |
 | `timezone` | IANA timezone name (e.g. `Asia/Shanghai`), used for quiet hours and the natural-day boundary. |
 | `dnd_start` / `dnd_end` | Quiet-hours start/end (`HH:MM`). |
-| `min_idle_seconds` / `max_idle_seconds` | Lower/upper bounds of the silence window (seconds). |
+| `min_idle_seconds` / `max_idle_seconds` | Lower/upper bounds of the silence window (seconds). The window starts when **the bot finishes speaking its previous turn**, not when you send a message — so a long tool run or a long reply is never interrupted. If a turn ends without producing a reply, the plugin stays silent rather than sending a catch-up message later. |
 
 ### Counter keys (`window_max_attempts` / `window_min_visible` / `day_max_silent` required, `day_max_attempts` optional)
 

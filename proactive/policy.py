@@ -74,15 +74,22 @@ def on_user_message(
     rng: Any,
     anchor_at: Optional[float] = None,
 ) -> SessionState:
-    """A real user message: re-anchor the silence window and clear the since-user counters.
+    """A real user message: open the window and mark that a reply is owed.
 
     ``anchor_at`` lets the caller use the message's own timestamp (``event.timestamp``) instead of
     the moment the hook ran; it defaults to ``now``. The anchor never moves backwards.
+
+    **No deadline is sampled here.** The idle window is measured from the bot's *reply*
+    (:func:`on_reply`), not from the user's message: a turn can spend twenty minutes in tool calls,
+    and sampling at the user's timestamp would let the window come due while the agent is still
+    working — queuing proactive rounds that the running turn then interrupts or that never commit.
+    ``awaiting_reply`` records the debt instead, and :func:`_evaluate_two_layer` refuses to release
+    while it is up.
     """
     anchor = float(now if anchor_at is None else anchor_at)
     state.last_user_at = max(state.last_user_at, anchor)
     state.anchor_at = anchor
-    state.deadline = sample_deadline(anchor, cfg, rng)
+    state.awaiting_reply = True
     # ``silent_count`` is the **day** silent budget and a real user message does NOT reset it —
     # only the day rollover does (a chat cannot refill the daily token brake). The window's own
     # budget is ``attempt_since_user``, cleared just below.
@@ -192,6 +199,12 @@ def _evaluate_two_layer(
     it just stops burning tokens on unprompted silent rounds. ``0`` on a knob means "no limit"; the
     all-zero case is rejected at config time, so at least one cap is always live here.
     """
+    if state.awaiting_reply:
+        # Reply-anchored window: the user has spoken and this bot has not finished answering, so
+        # the session is not idle yet. Nothing may be released and **no ticket may be queued** —
+        # the whole point is that a long tool turn fills no proactive backlog.
+        return state, "skip", C.REASON_AWAITING_REPLY
+
     rw = getattr(cfg, "window_max_attempts", None) or 0
     vw = getattr(cfg, "window_min_visible", 0) or 0
     sd = getattr(cfg, "day_max_silent", None) or 0
@@ -261,6 +274,8 @@ def commit_release(
     state.anchor_at = released_at
     state.deadline = sample_deadline(released_at, cfg, rng)
     state.pending = None
+    # The round reached the user (or the model chose silence): nothing is owed any more.
+    state.awaiting_reply = False
     return state, True
 
 
@@ -299,6 +314,48 @@ def resume(state: SessionState, cfg: _config.SessionConfig, now: float, rng: Any
     anchor = state.last_user_at if state.last_user_at > 0 else float(now)
     state.anchor_at = anchor
     state.deadline = sample_deadline(anchor, cfg, rng)
+    return state
+
+
+def on_reply(
+    state: SessionState,
+    cfg: _config.SessionConfig,
+    now: float,
+    rng: Any,
+) -> SessionState:
+    """The bot finished speaking: the idle window starts **here**.
+
+    This is the reply-anchored window. :func:`on_user_message` only records that a reply is owed;
+    the window is sampled at the moment the answer actually lands, so a turn that spends twenty
+    minutes in tool calls cannot burn the window while it is still working.
+    """
+    spoken_at = float(now)
+    state.anchor_at = spoken_at
+    state.deadline = sample_deadline(spoken_at, cfg, rng)
+    state.awaiting_reply = False
+    return state
+
+
+def on_startup(
+    state: SessionState,
+    cfg: _config.SessionConfig,
+    now: float,
+    rng: Any,
+) -> SessionState:
+    """A gateway restart: void the in-flight round and restart the clock — move no counter.
+
+    The release ticket died with the process, so it is dropped; the reply anchor is meaningless
+    across a restart, so the window is re-sampled from the startup moment (never a catch-up send).
+    ``awaiting_reply`` is cleared too: the turn that owed the reply is gone.
+
+    Every counters stays as-is. They record what the day already spent, and a restart must not
+    refresh a budget — otherwise restarting the gateway is a free way to buy another day's quota.
+    """
+    started_at = float(now)
+    state.pending = None
+    state.awaiting_reply = False
+    state.anchor_at = started_at
+    state.deadline = sample_deadline(started_at, cfg, rng)
     return state
 
 
